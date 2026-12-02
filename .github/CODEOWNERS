@@ -1,0 +1,9 @@
+* @DharitriCore/core-maintainers
+
+.github/* @DharitriCore/security
+
+*.yml @DharitriCore/security
+*.yaml @DharitriCore/security
+
+Dockerfile @DharitriCore/devops
+docker-compose*.yml @DharitriCore/devops
