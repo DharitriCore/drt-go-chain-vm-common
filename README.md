@@ -1,5 +1,5 @@
 <div style="text-align:center">
-  <img src="https://raw.githubusercontent.com/DharitriCore/drt-go-chain/master/dharitri-logo.svg" alt="DharitrI"/>
+  <img src="https://raw.githubusercontent.com/DharitriCore/drt-go-chain/main/dharitri-logo.svg" alt="DharitrI"/>
 </div>  
 
 <br>
