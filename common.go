@@ -36,6 +36,9 @@ const DCDTRoleBurnForAll = "DCDTRoleBurnForAll"
 // REWAIdentifier represents the identifier for the REWA in case of a transfer with MultIDCDTNFTTransfer built-in function
 const REWAIdentifier = "REWA-000000"
 
+// FixCorrectSmallIntAndGasLimitsFlag defines the flag that activates raw hooks copy gas limits and built-in hardening
+const FixCorrectSmallIntAndGasLimitsFlag core.EnableEpochFlag = "FixCorrectSmallIntAndGasLimitsFlag"
+
 // ValidateToken - validates the token ID
 func ValidateToken(tokenID []byte) bool {
 	tokenIDLen := len(tokenID)
