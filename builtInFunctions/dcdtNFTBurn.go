@@ -15,6 +15,7 @@ type dcdtNFTBurn struct {
 	dcdtStorageHandler    vmcommon.DCDTNFTStorageHandler
 	globalSettingsHandler vmcommon.ExtendedDCDTGlobalSettingsHandler
 	rolesHandler          vmcommon.DCDTRoleHandler
+	enableEpochsHandler   vmcommon.EnableEpochsHandler
 	funcGasCost           uint64
 	mutExecution          sync.RWMutex
 }
@@ -45,6 +46,25 @@ func NewDCDTNFTBurnFunc(
 		mutExecution:          sync.RWMutex{},
 	}
 
+	return e, nil
+}
+
+// NewDCDTNFTBurnFuncWithEnableEpochs returns the dcdt NFT burn built-in function component with enable epochs handler
+func NewDCDTNFTBurnFuncWithEnableEpochs(
+	funcGasCost uint64,
+	dcdtStorageHandler vmcommon.DCDTNFTStorageHandler,
+	globalSettingsHandler vmcommon.ExtendedDCDTGlobalSettingsHandler,
+	rolesHandler vmcommon.DCDTRoleHandler,
+	enableEpochsHandler vmcommon.EnableEpochsHandler,
+) (*dcdtNFTBurn, error) {
+	if check.IfNil(enableEpochsHandler) {
+		return nil, ErrNilEnableEpochsHandler
+	}
+	e, err := NewDCDTNFTBurnFunc(funcGasCost, dcdtStorageHandler, globalSettingsHandler, rolesHandler)
+	if err != nil {
+		return nil, err
+	}
+	e.enableEpochsHandler = enableEpochsHandler
 	return e, nil
 }
 
@@ -106,7 +126,8 @@ func (e *dcdtNFTBurn) processBuiltinFunction(
 	}
 
 	quantityToBurn := big.NewInt(0).SetBytes(vmInput.Arguments[2])
-	if dcdtData.Value.Cmp(quantityToBurn) < 0 {
+	fixLimits := !check.IfNil(e.enableEpochsHandler) && e.enableEpochsHandler.IsFlagEnabled(FixCorrectSmallIntAndGasLimitsFlag)
+	if dcdtData.Value.Cmp(quantityToBurn) < 0 || (fixLimits && quantityToBurn.Cmp(zero) <= 0) {
 		return nil, ErrInvalidNFTQuantity
 	}
 

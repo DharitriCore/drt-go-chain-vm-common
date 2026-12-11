@@ -337,6 +337,9 @@ func (e *dcdtNFTMultiTransfer) processDCDTNFTMultiTransferOnSenderShard(
 	admission *dcdtTransferAdmission,
 	fixTransferCount *bool,
 ) (*vmcommon.VMOutput, error) {
+	if check.IfNil(acntSnd) {
+		return nil, ErrNilUserAccount
+	}
 	dstAddress := vmInput.Arguments[0]
 	if err := e.checkMultiTransferSenderDestination(vmInput.CallerAddr, dstAddress); err != nil {
 		return nil, err

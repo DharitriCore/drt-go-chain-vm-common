@@ -117,6 +117,9 @@ func (e *dcdtNFTAddQuantity) processBuiltinFunction(
 	}
 
 	value := big.NewInt(0).SetBytes(vmInput.Arguments[2])
+	if e.enableEpochsHandler.IsFlagEnabled(FixCorrectSmallIntAndGasLimitsFlag) && value.Cmp(zero) <= 0 {
+		return nil, ErrInvalidNFTQuantity
+	}
 	if err = admission.check(acntSnd, vmInput, nonce, 0, dcdtData.Type, value); err != nil {
 		return nil, err
 	}

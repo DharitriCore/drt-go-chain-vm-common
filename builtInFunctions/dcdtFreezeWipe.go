@@ -76,6 +76,9 @@ func (e *dcdtFreezeWipe) ProcessBuiltinFunction(
 	if check.IfNil(acntDst) {
 		return nil, ErrNilUserAccount
 	}
+	if e.enableEpochsHandler.IsFlagEnabled(FixCorrectSmallIntAndGasLimitsFlag) && vmcommon.IsSystemAccountAddress(vmInput.RecipientAddr) {
+		return nil, ErrInvalidRcvAddr
+	}
 
 	dcdtTokenKey := append(e.keyPrefix, vmInput.Arguments[0]...)
 	identifier, nonce := extractTokenIdentifierAndNonceDCDTWipe(vmInput.Arguments[0])

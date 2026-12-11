@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"math"
 	"math/big"
+	"math/bits"
+	"sync"
 
 	"github.com/DharitriCore/drt-go-chain-core/core"
 	"github.com/DharitriCore/drt-go-chain-core/core/check"
@@ -12,16 +14,19 @@ import (
 )
 
 const numArgsPerAdd = 3
+const maxNoncesToDeletePerCall = 10000
 
 type dcdtDeleteMetaData struct {
 	baseActiveHandler
-	allowedAddress []byte
-	delete         bool
-	accounts       vmcommon.AccountsAdapter
-	keyPrefix      []byte
-	marshaller     vmcommon.Marshalizer
-	funcGasCost    uint64
-	function       string
+	allowedAddress      []byte
+	delete              bool
+	accounts            vmcommon.AccountsAdapter
+	keyPrefix           []byte
+	marshaller          vmcommon.Marshalizer
+	enableEpochsHandler vmcommon.EnableEpochsHandler
+	mutExecution        sync.RWMutex
+	funcGasCost         uint64
+	function            string
 }
 
 // ArgsNewDCDTDeleteMetadata defines the argument list for new dcdt delete metadata built in function
@@ -49,13 +54,14 @@ func NewDCDTDeleteMetadataFunc(
 	}
 
 	e := &dcdtDeleteMetaData{
-		keyPrefix:      []byte(baseDCDTKeyPrefix),
-		marshaller:     args.Marshalizer,
-		funcGasCost:    args.FuncGasCost,
-		accounts:       args.Accounts,
-		allowedAddress: args.AllowedAddress,
-		delete:         args.Delete,
-		function:       core.BuiltInFunctionMultiDCDTNFTTransfer,
+		keyPrefix:           []byte(baseDCDTKeyPrefix),
+		marshaller:          args.Marshalizer,
+		funcGasCost:         args.FuncGasCost,
+		accounts:            args.Accounts,
+		allowedAddress:      args.AllowedAddress,
+		delete:              args.Delete,
+		enableEpochsHandler: args.EnableEpochsHandler,
+		function:            core.BuiltInFunctionMultiDCDTNFTTransfer,
 	}
 
 	e.baseActiveHandler.activeHandler = func() bool {
@@ -66,7 +72,13 @@ func NewDCDTDeleteMetadataFunc(
 }
 
 // SetNewGasConfig is called whenever gas cost is changed
-func (e *dcdtDeleteMetaData) SetNewGasConfig(_ *vmcommon.GasCost) {
+func (e *dcdtDeleteMetaData) SetNewGasConfig(gasCost *vmcommon.GasCost) {
+	if gasCost == nil {
+		return
+	}
+	e.mutExecution.Lock()
+	e.funcGasCost = gasCost.BuiltInCost.DCDTNFTBurn
+	e.mutExecution.Unlock()
 }
 
 // ProcessBuiltinFunction resolves DCDT delete and add metadata function call
@@ -90,6 +102,22 @@ func (e *dcdtDeleteMetaData) ProcessBuiltinFunction(
 		return nil, ErrInvalidRcvAddr
 	}
 
+	gasRemaining := uint64(0)
+	if e.enableEpochsHandler.IsFlagEnabled(FixCorrectSmallIntAndGasLimitsFlag) {
+		numOperations, err := e.countAndValidateOperations(vmInput.Arguments)
+		if err != nil {
+			return nil, err
+		}
+		e.mutExecution.RLock()
+		funcGasCost := e.funcGasCost
+		e.mutExecution.RUnlock()
+		hi, gasToUse := bits.Mul64(numOperations, funcGasCost)
+		if hi != 0 || vmInput.GasProvided < gasToUse {
+			return nil, ErrNotEnoughGas
+		}
+		gasRemaining = vmInput.GasProvided - gasToUse
+	}
+
 	if e.delete {
 		err := e.deleteMetadata(vmInput.Arguments)
 		if err != nil {
@@ -102,15 +130,42 @@ func (e *dcdtDeleteMetaData) ProcessBuiltinFunction(
 		}
 	}
 
-	vmOutput := &vmcommon.VMOutput{ReturnCode: vmcommon.Ok}
+	vmOutput := &vmcommon.VMOutput{
+		ReturnCode:   vmcommon.Ok,
+		GasRemaining: gasRemaining,
+	}
 
 	return vmOutput, nil
 }
 
+func (e *dcdtDeleteMetaData) countAndValidateOperations(args [][]byte) (uint64, error) {
+	if !e.delete {
+		if len(args)%numArgsPerAdd != 0 || len(args) < numArgsPerAdd {
+			return 0, ErrInvalidNumOfArgs
+		}
+		return uint64(len(args) / numArgsPerAdd), nil
+	}
+	totalNonces := uint64(0)
+	err := e.forEachDeleteTokenInterval(args, true, func(_ []byte, startIndex, endIndex uint64) error {
+		count := endIndex - startIndex + 1
+		if count > maxNoncesToDeletePerCall || totalNonces > maxNoncesToDeletePerCall-count {
+			return ErrInvalidArguments
+		}
+		totalNonces += count
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if totalNonces == 0 {
+		return 0, ErrInvalidNumOfArgs
+	}
+	return totalNonces, nil
+}
+
 // input is list(tokenID-numIntervals-list(start,end))
 func (e *dcdtDeleteMetaData) deleteMetadata(args [][]byte) error {
-	lenArgs := uint64(len(args))
-	if lenArgs < 4 {
+	if len(args) < 4 {
 		return ErrInvalidNumOfArgs
 	}
 
@@ -119,65 +174,73 @@ func (e *dcdtDeleteMetaData) deleteMetadata(args [][]byte) error {
 		return err
 	}
 
-	for i := uint64(0); i+1 < uint64(len(args)); {
-		tokenID := args[i]
-		numIntervals := big.NewInt(0).SetBytes(args[i+1]).Uint64()
-		i += 2
-
-		if !vmcommon.ValidateToken(tokenID) {
-			return ErrInvalidTokenID
-		}
-
-		if i >= lenArgs {
-			return ErrInvalidNumOfArgs
-		}
-
-		if numIntervals == 0 {
-			return ErrInvalidNumOfArgs
-		}
-
-		err = e.deleteMetadataForListIntervals(systemAcc, tokenID, args, i, numIntervals)
-		if err != nil {
-			return err
-		}
-
-		i += numIntervals * 2
-	}
-
-	err = e.accounts.SaveAccount(systemAcc)
+	strict := e.enableEpochsHandler.IsFlagEnabled(FixCorrectSmallIntAndGasLimitsFlag)
+	err = e.forEachDeleteTokenInterval(args, strict, func(tokenID []byte, startIndex, endIndex uint64) error {
+		return e.deleteMetadataForInterval(systemAcc, tokenID, startIndex, endIndex)
+	})
 	if err != nil {
 		return err
 	}
 
-	return nil
+	return e.accounts.SaveAccount(systemAcc)
 }
 
-func (e *dcdtDeleteMetaData) deleteMetadataForListIntervals(
-	systemAcc vmcommon.UserAccountHandler,
-	tokenID []byte,
+func (e *dcdtDeleteMetaData) forEachDeleteTokenInterval(
 	args [][]byte,
-	index, numIntervals uint64,
+	strict bool,
+	fn func(tokenID []byte, startIndex, endIndex uint64) error,
 ) error {
 	lenArgs := uint64(len(args))
-	for k := uint64(0); k < numIntervals; k++ {
-		if k > (lenArgs-index)/2 {
-			return ErrInvalidNumOfArgs
-		}
-
-		j := index + k*2
-		if j > lenArgs-2 {
-			return ErrInvalidNumOfArgs
-		}
-
-		startIndex := big.NewInt(0).SetBytes(args[j]).Uint64()
-		endIndex := big.NewInt(0).SetBytes(args[j+1]).Uint64()
-
-		err := e.deleteMetadataForInterval(systemAcc, tokenID, startIndex, endIndex)
-		if err != nil {
-			return err
-		}
+	if lenArgs < 4 {
+		return ErrInvalidNumOfArgs
 	}
-
+	for i := uint64(0); (strict && i < lenArgs) || (!strict && i+1 < lenArgs); {
+		if i+1 >= lenArgs {
+			return ErrInvalidNumOfArgs
+		}
+		tokenID := args[i]
+		numIntervalsBig := big.NewInt(0).SetBytes(args[i+1])
+		if strict && !numIntervalsBig.IsUint64() {
+			return ErrInvalidNumOfArgs
+		}
+		numIntervals := numIntervalsBig.Uint64()
+		i += 2
+		if !vmcommon.ValidateToken(tokenID) {
+			return ErrInvalidTokenID
+		}
+		if i >= lenArgs || numIntervals == 0 {
+			return ErrInvalidNumOfArgs
+		}
+		if strict && numIntervals > (lenArgs-i)/2 {
+			return ErrInvalidNumOfArgs
+		}
+		for k := uint64(0); k < numIntervals; k++ {
+			if !strict && k > (lenArgs-i)/2 {
+				return ErrInvalidNumOfArgs
+			}
+			j := i + k*2
+			if j > lenArgs-2 {
+				return ErrInvalidNumOfArgs
+			}
+			startBig := big.NewInt(0).SetBytes(args[j])
+			endBig := big.NewInt(0).SetBytes(args[j+1])
+			if strict && (!startBig.IsUint64() || !endBig.IsUint64()) {
+				return ErrInvalidArguments
+			}
+			startIndex := startBig.Uint64()
+			endIndex := endBig.Uint64()
+			if endIndex < startIndex || endIndex == math.MaxUint64 {
+				return ErrInvalidArguments
+			}
+			if startIndex == 0 {
+				return ErrInvalidNonce
+			}
+			if err := fn(tokenID, startIndex, endIndex); err != nil {
+				return err
+			}
+		}
+		i += numIntervals * 2
+	}
 	return nil
 }
 
@@ -186,13 +249,6 @@ func (e *dcdtDeleteMetaData) deleteMetadataForInterval(
 	tokenID []byte,
 	startIndex, endIndex uint64,
 ) error {
-	if endIndex < startIndex || endIndex == math.MaxUint64 {
-		return ErrInvalidArguments
-	}
-	if startIndex == 0 {
-		return ErrInvalidNonce
-	}
-
 	dcdtTokenKey := append(e.keyPrefix, tokenID...)
 	for nonce := startIndex; nonce <= endIndex; nonce++ {
 		dcdtNFTTokenKey := computeDCDTNFTTokenKey(dcdtTokenKey, nonce)
